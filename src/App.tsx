@@ -3,6 +3,16 @@ import type { CSSProperties, FormEvent, ReactNode } from "react";
 import type { Session } from "@supabase/supabase-js";
 import * as tus from "tus-js-client";
 import { supabase } from "./lib/supabase";
+import { photoUploadError } from "./lib/photo-upload-errors";
+import {
+  canWatchContent,
+  expandPublishedCatalogRecords,
+  matchesContentGroup,
+  publishPhotoSetIfPopulated,
+  photoSetError,
+  uploadAndPersistPhotoSetFiles,
+} from "./lib/photo-set-workflow";
+import { readSetupToken, removeSetupToken } from "./lib/membership-setup-link";
 import "./App.css";
 import spikeydeeVipLogo from "./assets/spikeydeevip-logo.png";
 import bimboyLogo from "./assets/bimboy-logo.png";
@@ -36,16 +46,16 @@ type CheckoutStatus =
   | "expired";
 
 type CheckoutStatusResponse = {
+  linkedExistingAccount?: boolean;
   ok: boolean;
   status: CheckoutStatus;
   plan?: PaidPlan;
   email?: string;
-  expiresAt?: string | null;
-  accessSessionId?: string | null;
   message?: string;
 };
 
 type CheckoutActivationResponse = {
+  recoveredExistingAccount?: boolean;
   ok: boolean;
   email: string;
   plan: PaidPlan;
@@ -355,7 +365,8 @@ type VideoFormState = {
    CONSTANTS
    ========================================================= */
 
-const THIRTY_DAY_PRICE = "$9.99";
+const THIRTY_DAY_PRICE = "$9.99 USD";
+const THIRTY_DAY_RENEWAL_PRICE = "$32.99 USD";
 const TWO_DAY_PRICE = "$0.99";
 const TWO_DAY_RENEWAL_PRICE = "$32.99";
 
@@ -364,6 +375,9 @@ const MEMBERSHIP_STORAGE_KEY =
 
 const PENDING_CHECKOUT_STORAGE_KEY =
   "spikeydeevip-pending-checkout";
+
+const PENDING_SETUP_STORAGE_KEY =
+  "spikeydeevip-pending-account-setup";
 
 type PaidPlan = Exclude<AccessLevel, "none">;
 
@@ -726,7 +740,7 @@ type AccessModalProps = {
   onClose: () => void;
   onCheckEmail: (
     email: string
-  ) => Promise<string | null>;
+  ) => Promise<{ availablePlans: PaidPlan[] } | { message: string }>;
   onStartCheckout: (
     plan: PaidPlan,
     email: string
@@ -745,6 +759,7 @@ function AccessModal({
   const [notice, setNotice] = useState("");
   const [emailCheckBusy, setEmailCheckBusy] = useState(false);
   const [checkoutBusyPlan, setCheckoutBusyPlan] = useState<PaidPlan | null>(null);
+  const [availablePlans, setAvailablePlans] = useState<PaidPlan[] | null>(null);
 
   const continueToPlans = async (
     event: FormEvent<HTMLFormElement>
@@ -773,23 +788,23 @@ function AccessModal({
     setNotice("");
     setEmailCheckBusy(true);
 
-    const existingMembershipMessage =
-      await onCheckEmail(normalized);
+    const precheck = await onCheckEmail(normalized);
 
     setEmailCheckBusy(false);
 
-    if (existingMembershipMessage) {
-      setNotice(existingMembershipMessage);
+    if ("message" in precheck) {
+      setNotice(precheck.message);
       return;
     }
 
+    setAvailablePlans(precheck.availablePlans);
     setStep(2);
   };
 
   const choosePlan = async (
     plan: PaidPlan
   ) => {
-    if (checkoutBusyPlan) return;
+    if (checkoutBusyPlan || (availablePlans && !availablePlans.includes(plan))) return;
 
     setCheckoutBusyPlan(plan);
     setNotice("");
@@ -1442,20 +1457,22 @@ function AccessModal({
 
         </div>
 
-        {/* =================================================
+       {/* =================================================
             MEMBERSHIP GRID
             ================================================= */}
 
-        <div
+<div
           className="vip-access-grid"
           style={{
-            marginTop:
-              "10px",
+            display: "grid",
+            gridTemplateColumns: "1fr",
+            width: "100%",
+            maxWidth: "1060px",
+            margin: "16px auto 0",
           }}
         >
 
-          {/* BIMBOY ALL ACCESS — LAUNCHES 10/10/26 */}
-
+          {/* HIDDEN: BIMBOY ALL ACCESS (1 Year) & 30 DAY MEMBERSHIP
           <article
             className={`vip-access-card bimboy-launch-card${
               isCurrentPlan("lifetime") ? " vip-access-card-current" : ""
@@ -1521,35 +1538,17 @@ function AccessModal({
             </button>
           </article>
 
-
-
-
-
-
-          {/* 30 DAY */}
-
           <article
             className={`vip-access-card${
               isCurrentPlan("thirty_day") ? " vip-access-card-current" : ""
             }`}
             style={memberPlanCardStyle("thirty_day")}
           >
-
             <div className="spikeydeevip-badge-slot">
-
-
               <img
-
-
                 src={spikeydeeVipLogo}
-
-
                 alt="SpikeyDee VIP Only"
-
-
                 className="spikeydeevip-only-badge"
-
-
               />
               <span
                 aria-hidden="true"
@@ -1557,57 +1556,46 @@ function AccessModal({
               >
                 ONLY
               </span>
-
-
             </div>
 
-            <h3 className="membership-plan-title"
+            <h3
+              className="membership-plan-title"
               style={{
-                margin:
-                  "12px 0 8px",
-
-                fontSize:
-                  "24px",
+                margin: "12px 0 8px",
+                fontSize: "24px",
               }}
             >
               30 Day Membership
             </h3>
 
-
-            <div className="membership-plan-price"
+            <div
+              className="membership-plan-price"
               style={{
-                fontSize:
-                  "38px",
-
-                fontWeight:
-                  850,
+                fontSize: "38px",
+                fontWeight: 850,
               }}
             >
               {THIRTY_DAY_PRICE}
             </div>
 
-
-            <div className="membership-plan-period"
+            <div
+              className="membership-plan-period"
               style={{
-                color:
-                  "var(--text-muted)",
-
-                marginTop:
-                  "2px",
+                color: "var(--text-muted)",
+                marginTop: "2px",
               }}
             >
-              / first 30 days
+              for the first 30 days, then {THIRTY_DAY_RENEWAL_PRICE} every 30 days until canceled
             </div>
 
-
             <p className="membership-card-disclosure">
-              First 30 days for $9.99. After the first 30 days, membership automatically renews at $32.99 every 30 days until cancelled.</p>
-
+              First 30 days for $9.99. After the first 30 days, membership automatically renews at $32.99 every 30 days until cancelled.
+            </p>
 
             <button
               type="button"
               className="primary-button"
-              disabled={isCurrentPlan("thirty_day")}
+              disabled={isCurrentPlan("thirty_day") || availablePlans?.includes("thirty_day") === false}
               onClick={() => {
                 if (!isCurrentPlan("thirty_day")) {
                   void choosePlan("thirty_day");
@@ -1618,13 +1606,14 @@ function AccessModal({
                 ? "CURRENT PLAN"
                 : checkoutBusyPlan === "thirty_day"
                   ? "OPENING CCBILL…"
-                  : hasCurrentPlan
-                    ? "UPGRADE"
-                    : "START MEMBERSHIP"}
+                  : availablePlans?.includes("thirty_day") === false
+                    ? "TEMPORARILY UNAVAILABLE"
+                    : hasCurrentPlan
+                      ? "UPGRADE"
+                      : "START MEMBERSHIP"}
             </button>
-
           </article>
-
+          */}
 
           {/* 2 DAY */}
 
@@ -1634,22 +1623,11 @@ function AccessModal({
             }`}
             style={memberPlanCardStyle("two_day_pass")}
           >
-
             <div className="spikeydeevip-badge-slot">
-
-
               <img
-
-
                 src={spikeydeeVipLogo}
-
-
                 alt="SpikeyDee VIP Only"
-
-
                 className="spikeydeevip-only-badge"
-
-
               />
               <span
                 aria-hidden="true"
@@ -1657,64 +1635,48 @@ function AccessModal({
               >
                 ONLY
               </span>
-
-
             </div>
 
-            <h3 className="membership-plan-title"
+            <h3
+              className="membership-plan-title"
               style={{
-                margin:
-                  "12px 0 8px",
-
-                fontSize:
-                  "24px",
+                margin: "12px 0 8px",
+                fontSize: "24px",
               }}
             >
               2 Day Pass
             </h3>
 
-
-            <div className="membership-plan-price"
+            <div
+              className="membership-plan-price"
               style={{
-                fontSize:
-                  "38px",
-
-                fontWeight:
-                  850,
+                fontSize: "38px",
+                fontWeight: 850,
               }}
             >
               {TWO_DAY_PRICE}
             </div>
 
-
-            <div className="membership-plan-period"
+            <div
+              className="membership-plan-period"
               style={{
-                color:
-                  "var(--text-muted)",
-
-                marginTop:
-                  "2px",
+                color: "var(--text-muted)",
+                marginTop: "2px",
               }}
             >
               / first 2 days
             </div>
 
-
             <p className="membership-card-disclosure">
-              Initial 2-day promotional
-              access. After 2 days,
-              membership automatically
-              renews at{" "}
-              {TWO_DAY_RENEWAL_PRICE}{" "}
-              every 30 days until
+              Initial 2-day promotional access. After 2 days, membership
+              automatically renews at {TWO_DAY_RENEWAL_PRICE} every 30 days until
               cancelled.
             </p>
-
 
             <button
               type="button"
               className="primary-button"
-              disabled={isCurrentPlan("two_day_pass")}
+              disabled={isCurrentPlan("two_day_pass") || availablePlans?.includes("two_day_pass") === false}
               onClick={() => {
                 if (!isCurrentPlan("two_day_pass")) {
                   void choosePlan("two_day_pass");
@@ -1725,14 +1687,14 @@ function AccessModal({
                 ? "CURRENT PLAN"
                 : checkoutBusyPlan === "two_day_pass"
                   ? "OPENING CCBILL…"
-                  : hasCurrentPlan
-                    ? "UPGRADE"
-                    : "START MEMBERSHIP"}
+                  : availablePlans?.includes("two_day_pass") === false
+                    ? "TEMPORARILY UNAVAILABLE"
+                    : hasCurrentPlan
+                      ? "UPGRADE"
+                      : "START MEMBERSHIP"}
             </button>
-
           </article>
-
-        </div>
+          </div>
 
 
         {/* BIMBOY MEMBERSHIP BENEFITS */}
@@ -2146,15 +2108,15 @@ const [sortOrder, setSortOrder] = useState<"newest" | "oldest">("newest");
 const filteredItems = items
   .filter((item) => {
     if (mediaFilter === "solo_pics") {
-      return item.contentGroup === "solo_pics";
+      return matchesContentGroup(item, "solo_pics");
     }
 
     if (mediaFilter === "solo_videos") {
-      return item.contentGroup === "solo_videos";
+      return matchesContentGroup(item, "solo_videos");
     }
 
     if (mediaFilter === "collabs") {
-      return item.contentGroup === "collabs";
+      return matchesContentGroup(item, "collabs");
     }
 
     return false;
@@ -2999,12 +2961,14 @@ function FavoritesPage({
 
 type CheckoutReturnModalProps = {
   checkoutId: string | null;
+  setupToken: string | null;
   onActivated: (membership: MembershipState) => void;
   onClose: () => void;
 };
 
 function CheckoutReturnModal({
   checkoutId,
+  setupToken,
   onClose,
 }: CheckoutReturnModalProps) {
   const [status, setStatus] = useState<CheckoutStatus>("pending");
@@ -3034,10 +2998,52 @@ function CheckoutReturnModal({
     const checkStatus = async () => {
       attempts += 1;
 
+let statusToken = "";
+
+try {
+  const stored = sessionStorage.getItem(
+    PENDING_CHECKOUT_STORAGE_KEY
+  );
+
+  if (stored) {
+    const parsed = JSON.parse(stored) as {
+      checkoutId?: string;
+      statusToken?: string;
+    };
+
+    if (
+      parsed.checkoutId === checkoutId &&
+      typeof parsed.statusToken === "string" &&
+      /^[a-fA-F0-9]{64}$/.test(parsed.statusToken)
+    ) {
+      statusToken = parsed.statusToken;
+    }
+  }
+} catch {
+  statusToken = "";
+}
+
+const validSetupToken =
+  typeof setupToken === "string" &&
+  /^[a-fA-F0-9]{64}$/.test(setupToken);
+
+if (!statusToken && !validSetupToken) {
+  setStatus("failed");
+  setStatusMessage(
+    "Your secure checkout session could not be verified. Please use your account setup email or contact support."
+  );
+  return;
+}
+
 const { data, error } = await supabase.functions.invoke(
   "membership-status",
   {
-    body: { checkoutId },
+body: {
+  checkoutId,
+  ...(validSetupToken
+    ? { setupToken }
+    : { statusToken }),
+},
   }
 );
 
@@ -3076,6 +3082,18 @@ const { data, error } = await supabase.functions.invoke(
         setPlan(result.plan);
       }
 
+      if (result.status === "paid" && result.linkedExistingAccount) {
+        sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+        window.location.replace("/account");
+        return;
+      }
+
+      if (result.status === "paid" && !validSetupToken) {
+        setStatus("failed");
+        setStatusMessage("Payment confirmed. Use the secure setup link in your email to create your account. If it does not arrive, contact support. Do not pay again.");
+        return;
+      }
+
       if (result.status === "paid") {
         setStatusMessage(
           "Payment confirmed. Create your Spikeydee VIP password to activate your account."
@@ -3110,7 +3128,7 @@ const { data, error } = await supabase.functions.invoke(
         window.clearTimeout(timer);
       }
     };
-  }, [checkoutId]);
+  }, [checkoutId, setupToken]);
 
   const createAccount = async (
     event: FormEvent<HTMLFormElement>
@@ -3147,10 +3165,11 @@ if (!passwordMeetsRequirements) {
     const { data, error } = await supabase.functions.invoke(
       "membership-create-account",
       {
-        body: {
-          checkoutId,
-          password,
-        },
+body: {
+  checkoutId,
+  setupToken,
+  password,
+},
       }
     );
 
@@ -3165,6 +3184,17 @@ if (!passwordMeetsRequirements) {
     if (!result?.ok || !result.email) {
       setErrorMessage(
         "Your payment is confirmed, but the member account could not be activated."
+      );
+      setCreating(false);
+      return;
+    }
+
+    if (result.recoveredExistingAccount) {
+      sessionStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+      sessionStorage.removeItem(PENDING_SETUP_STORAGE_KEY);
+
+      setErrorMessage(
+        "Your membership has been activated. Sign in using your existing password or use Forgot Password. Do not pay again."
       );
       setCreating(false);
       return;
@@ -3187,6 +3217,10 @@ if (!passwordMeetsRequirements) {
     sessionStorage.removeItem(
       PENDING_CHECKOUT_STORAGE_KEY
     );
+
+sessionStorage.removeItem(
+  PENDING_SETUP_STORAGE_KEY
+);
 
 window.location.replace("/account");
 return;
@@ -3358,7 +3392,7 @@ return;
           </>
         )}
 
-        {status !== "paid" && (
+        {!creating && (
           <button
             type="button"
             className="secondary-button"
@@ -6889,7 +6923,7 @@ if (incoming.sender_role === "member") {
     setManagedPhotosLoading(false);
 
     if (error) {
-      setErrorMessage(error.message);
+      setErrorMessage(photoUploadError("Photo metadata retrieval (photo_set_images)", error));
       return;
     }
 
@@ -6928,146 +6962,83 @@ if (incoming.sender_role === "member") {
   };
   const [resumingPhotoSet, setResumingPhotoSet] = useState(false);
   const resumePhotoSetUpload = async (files: File[]) => {
-  if (!managedPhotoSet || files.length === 0 || resumingPhotoSet) {
-    return;
-  }
-
-  setResumingPhotoSet(true);
-
-  const existingFileNames = new Set(
-    managedPhotos.map(
-      (photo) =>
-        photo.storage_path
-          .split("/")
-          .pop()
-          ?.replace(/^\d+-/, "") ?? photo.storage_path,
-    ),
-  );
-
-  let nextSortOrder =
-    Math.max(-1, ...managedPhotos.map((photo) => photo.sort_order)) + 1;
-  let nextFileNumber = managedPhotos.length + 1;
-  let skippedCount = 0;
-  const failedFiles: string[] = [];
-
-  const pendingRows: Array<{
-    content_id: string;
-    storage_path: string;
-    sort_order: number;
-    alt_text: null;
-  }> = [];
-
-  const savePendingRows = async () => {
-    if (pendingRows.length === 0) return;
-
-    const rowsToSave = [...pendingRows];
-
-    const { error } = await supabase
-      .from("photo_set_images")
-      .insert(rowsToSave);
-
-    if (error) throw error;
-
-    pendingRows.length = 0;
-  };
-
-  try {
-    for (const file of files) {
-      const fileName = safeFileName(file.name);
-
-      if (existingFileNames.has(fileName)) {
-        skippedCount += 1;
-        continue;
-      }
-
-      const storagePath = `${managedPhotoSet.id}/${String(
-        nextFileNumber,
-      ).padStart(3, "0")}-${fileName}`;
-
-      const sortOrder = nextSortOrder;
-      nextFileNumber += 1;
-      nextSortOrder += 1;
-
-      let uploadError: unknown = null;
-
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        const { error } = await supabase.storage
-          .from("photo-sets")
-          .upload(storagePath, file, {
-            contentType: file.type,
-            upsert: false,
-          });
-
-        if (!error) {
-          uploadError = null;
-          break;
-        }
-
-        uploadError = error;
-
-        if (attempt < 3) {
-          await new Promise((resolve) =>
-            window.setTimeout(resolve, 1_500),
-          );
-        }
-      }
-
-      if (uploadError) {
-        console.error(`Could not upload ${file.name}`, uploadError);
-        failedFiles.push(file.name);
-        continue;
-      }
-
-      pendingRows.push({
-        content_id: managedPhotoSet.id,
-        storage_path: storagePath,
-        sort_order: sortOrder,
-        alt_text: null,
-      });
-
-      existingFileNames.add(fileName);
-
-      if (pendingRows.length >= 10) {
-        await savePendingRows();
-      }
-
-      await new Promise((resolve) => window.setTimeout(resolve, 300));
+    if (!managedPhotoSet || files.length === 0 || resumingPhotoSet) {
+      return;
     }
 
-    await savePendingRows();
+    setResumingPhotoSet(true);
 
-    const { data, error: loadError } = await supabase
-      .from("photo_set_images")
-      .select("id, storage_path, sort_order, title")
-      .eq("content_id", managedPhotoSet.id)
-      .order("sort_order", { ascending: true });
+    try {
+      const result = await uploadAndPersistPhotoSetFiles(
+        managedPhotoSet.id,
+        files,
+        {
+          loadRows: async () => {
+            const { data, error } = await supabase
+              .from("photo_set_images")
+              .select("storage_path, sort_order")
+              .eq("content_id", managedPhotoSet.id)
+              .order("sort_order", { ascending: true });
+            return { data, error };
+          },
+          uploadObject: async (storagePath, file) => {
+            const { error } = await supabase.storage
+              .from("photo-sets")
+              .upload(storagePath, file, {
+                contentType: file.type,
+                upsert: false,
+              });
+            return { error };
+          },
+          insertRows: async (rows) => {
+            const { error } = await supabase
+              .from("photo_set_images")
+              .insert(rows);
+            return { error };
+          },
+          updatePhotoCount: async (count) => {
+            const { error } = await supabase
+              .from("videos")
+              .update({ photo_count: count })
+              .eq("id", managedPhotoSet.id);
+            return { error };
+          },
+          retryDelay: (milliseconds) =>
+            new Promise<void>((resolve) =>
+              window.setTimeout(resolve, milliseconds),
+            ),
+        },
+      );
 
-    if (loadError) throw loadError;
+      const { data, error } = await supabase
+        .from("photo_set_images")
+        .select("id, storage_path, sort_order, title")
+        .eq("content_id", managedPhotoSet.id)
+        .order("sort_order", { ascending: true });
 
-    const updatedPhotos = (data ?? []) as typeof managedPhotos;
+      if (error) {
+        throw new Error(
+          photoSetError("Photo metadata retrieval for Studio", error),
+        );
+      }
 
-    const { error: countError } = await supabase
-      .from("videos")
-      .update({ photo_count: updatedPhotos.length })
-      .eq("id", managedPhotoSet.id);
-
-    if (countError) throw countError;
-
-    setManagedPhotos(updatedPhotos);
-    setMessage(
-      failedFiles.length === 0
-        ? `Photo set now has ${updatedPhotos.length} photos. ${skippedCount} existing photos were skipped.`
-        : `Photo set now has ${updatedPhotos.length} photos. ${failedFiles.length} uploads failed.`,
-    );
-    onCatalogChanged();
-  } catch (error) {
-    setErrorMessage(
-      error instanceof Error ? error.message : "Photo resume failed.",
-    );
-  } finally {
-    setResumingPhotoSet(false);
-  }
-};
+      const updatedPhotos = (data ?? []) as typeof managedPhotos;
+      setManagedPhotos(updatedPhotos);
+      setMessage(
+        result.failedFiles.length === 0
+          ? `Photo set now has ${result.persistedCount} photos. ${result.skippedCount} existing photos were skipped.`
+          : `Photo set now has ${result.persistedCount} photos. ${result.failedFiles.length} file operation(s) failed: ${result.failedFiles.slice(0, 5).join("; ")}`,
+      );
+      if (result.failedFiles.length > 0) {
+        setErrorMessage(result.failedFiles.slice(0, 5).join("; "));
+      }
+      onCatalogChanged();
+    } catch (error) {
+      setErrorMessage(photoSetError("Photo resume", error));
+    } finally {
+      setResumingPhotoSet(false);
+    }
+  };
   const [modelApplications, setModelApplications] =
     useState<ModelApplication[]>([]);
   const [modelApplicationsLoading, setModelApplicationsLoading] =
@@ -9388,8 +9359,47 @@ const saveHeroSettings = async () => {
     let bunnyLibraryId = editingVideo?.bunny_library_id ?? null;
     let bunnyStatus = editingVideo?.bunny_status ?? null;
     let newThumbnailUrl: string | null = editingVideo?.thumbnail_url ?? null;
+    let wasPublished = editingVideo?.is_published ?? false;
 
     try {
+      if (
+        editingVideo &&
+        form.contentType === "photo_set" &&
+        form.isPublished &&
+        wasPublished
+      ) {
+        const { count, error } = await supabase
+          .from("photo_set_images")
+          .select("id", { count: "exact", head: true })
+          .eq("content_id", editingVideo.id);
+
+        if (error) {
+          throw new Error(
+            photoSetError(
+              "Photo metadata verification before saving published set",
+              error,
+            ),
+          );
+        }
+
+        if (!count) {
+          const { error: unpublishError } = await supabase
+            .from("videos")
+            .update({ is_published: false })
+            .eq("id", editingVideo.id);
+
+          if (unpublishError) {
+            throw new Error(
+              photoSetError(
+                "Unpublish empty photo set (videos)",
+                unpublishError,
+              ),
+            );
+          }
+          wasPublished = false;
+        }
+      }
+
    if (
   !editingVideo &&
   form.contentType === "video" &&
@@ -9452,7 +9462,8 @@ if (
           .from("videos")
           .update({
             ...payload,
-            ...(form.isPublished !== editingVideo.is_published
+            ...(form.isPublished !== wasPublished
+              && (form.contentType !== "photo_set" || !form.isPublished)
               ? { is_published: form.isPublished }
               : {}),
           })
@@ -9511,89 +9522,113 @@ if (
   : "Video uploaded to Bunny Stream and saved as a draft. Complete the compliance review, then publish it."
         );
       }
-if (form.contentType === "photo_set" && photoSetFiles.length > 0) {
+if (form.contentType === "photo_set") {
   if (!savedVideoId) {
     throw new Error("Photo set record could not be created.");
   }
 
-  setUploadStatus("Uploading photo set images…");
+  setUploadStatus("Uploading and saving photo set images…");
 
-  const imageRows: {
-    content_id: string;
-    storage_path: string;
-    sort_order: number;
-    alt_text: null;
-  }[] = [];
+  const photoUploadResult = await uploadAndPersistPhotoSetFiles(
+    savedVideoId,
+    photoSetFiles,
+    {
+      loadRows: async () => {
+        const { data, error } = await supabase
+          .from("photo_set_images")
+          .select("storage_path, sort_order")
+          .eq("content_id", savedVideoId);
+        return { data, error };
+      },
+      uploadObject: async (storagePath, file) => {
+        const { error } = await supabase.storage
+          .from("photo-sets")
+          .upload(storagePath, file, {
+            contentType: file.type,
+            upsert: false,
+          });
+        return { error };
+      },
+      insertRows: async (rows) => {
+        const { error } = await supabase
+          .from("photo_set_images")
+          .insert(rows);
+        return { error };
+      },
+      updatePhotoCount: async (count) => {
+        const { error } = await supabase
+          .from("videos")
+          .update({ photo_count: count })
+          .eq("id", savedVideoId);
+        return { error };
+      },
+      retryDelay: (milliseconds) =>
+        new Promise<void>((resolve) =>
+          window.setTimeout(resolve, milliseconds),
+        ),
+    },
+  );
 
-const failedPhotoUploads: string[] = [];
-
-for (const [index, file] of photoSetFiles.entries()) {
-  const storagePath = `${savedVideoId}/${String(index + 1).padStart(
-    3,
-    "0",
-  )}-${safeFileName(file.name)}`;
-
-  let uploadError: unknown = null;
-
-for (let attempt = 1; attempt <= 3; attempt += 1) {
-  const { error } = await supabase.storage
-    .from("photo-sets")
-    .upload(storagePath, file, {
-      contentType: file.type,
-      upsert: false,
-    });
-
-  if (!error) {
-    uploadError = null;
-    break;
+  if (photoUploadResult.failedFiles.length > 0) {
+    setErrorMessage(
+      `${photoUploadResult.failedFiles.length} photo operation(s) failed. A photo set cannot be published without a saved photo row. ${photoUploadResult.failedFiles.slice(0, 5).join("; ")}`,
+    );
+    setMessage(
+      `Photo set has ${photoUploadResult.persistedCount} persisted photos. Use Manage Photos to retry failed files.`,
+    );
+  } else {
+    setMessage(
+      `Photo set saved with ${photoUploadResult.persistedCount} photos. Complete the compliance review, then publish it.`,
+    );
   }
 
-  uploadError = error;
-
-  if (attempt < 3) {
-    await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+  if (wasPublished && photoUploadResult.persistedCount === 0) {
+    const { error } = await supabase
+      .from("videos")
+      .update({ is_published: false })
+      .eq("id", savedVideoId);
+    if (error) {
+      throw new Error(
+        photoSetError("Unpublish empty photo set (videos)", error),
+      );
+    }
+    setErrorMessage(
+      "Photo set was unpublished because it has no persisted photos.",
+    );
+  } else if (
+    editingVideo &&
+    form.isPublished &&
+    !wasPublished &&
+    photoUploadResult.persistedCount > 0 &&
+    photoUploadResult.failedFiles.length === 0
+  ) {
+    const didPublish = await publishPhotoSetIfPopulated(
+      async () => {
+        const { count, error } = await supabase
+          .from("photo_set_images")
+          .select("id", { count: "exact", head: true })
+          .eq("content_id", savedVideoId);
+        return { count, error };
+      },
+      async () => {
+        const { error } = await supabase
+          .from("videos")
+          .update({ is_published: true })
+          .eq("id", savedVideoId);
+        return { error };
+      },
+    );
+    if (!didPublish) {
+      setErrorMessage("A photo set needs at least one saved photo before publishing.");
+    }
+  } else if (
+    editingVideo &&
+    form.isPublished &&
+    !wasPublished &&
+    photoUploadResult.persistedCount === 0
+  ) {
+    setErrorMessage("A photo set needs at least one saved photo before publishing.");
   }
-}
-
-if (uploadError) {
-  console.error(`Could not upload ${file.name}`, uploadError);
-  failedPhotoUploads.push(file.name);
-  continue;
-}
-
-await new Promise((resolve) => window.setTimeout(resolve, 300));
-
-  imageRows.push({
-    content_id: savedVideoId,
-    storage_path: storagePath,
-    sort_order: index,
-    alt_text: null,
-  });
-}
-
-  const { error: imagesError } = await supabase
-    .from("photo_set_images")
-    .insert(imageRows);
-
-  if (imagesError) {
-    throw imagesError;
-  }
-
-  const { error: countError } = await supabase
-    .from("videos")
-    .update({ photo_count: imageRows.length })
-    .eq("id", savedVideoId);
-
-  if (countError) {
-    throw countError;
-  }
-setMessage(
-  failedPhotoUploads.length === 0
-    ? `Photo set saved with ${imageRows.length} photos. Complete compliance review, then publish it.`
-    : `Photo set saved with ${imageRows.length} of ${photoSetFiles.length} photos. ${failedPhotoUploads
-        .slice(0, 5)
-        .join(", ")}${failedPhotoUploads.length > 5 ? "…" : ""}`,
-);
 }
       if (savedVideoId && hasAnyComplianceInput) {
         setUploadStatus("Saving production compliance links…");
@@ -9624,6 +9659,10 @@ setForm((current) => ({
     } catch (error) {
       const text = describeSupabaseError(error, "Upload failed.");
       console.error("Studio Bunny upload workflow failed:", error);
+      if (form.contentType === "photo_set" && savedVideoId) {
+        await loadVideos();
+        await onCatalogChanged();
+      }
       setErrorMessage(text);
       setUploadStatus("");
     } finally {
@@ -9634,14 +9673,45 @@ setForm((current) => ({
 const togglePublished = async (video: VideoRecord) => {
   setErrorMessage("");
 
-  const { error } = await supabase
-    .from("videos")
-    .update({ is_published: !video.is_published })
-    .eq("id", video.id);
+  if (video.content_type === "photo_set" && !video.is_published) {
+    try {
+      const didPublish = await publishPhotoSetIfPopulated(
+        async () => {
+          const { count, error } = await supabase
+            .from("photo_set_images")
+            .select("id", { count: "exact", head: true })
+            .eq("content_id", video.id);
+          return { count, error };
+        },
+        async () => {
+          const { error } = await supabase
+            .from("videos")
+            .update({ is_published: true })
+            .eq("id", video.id);
+          return { error };
+        },
+      );
 
-  if (error) {
-    setErrorMessage(`Could not update publishing: ${error.message}`);
-    return;
+      if (!didPublish) {
+        setErrorMessage(
+          "A photo set needs at least one saved photo before publishing. Use Manage Photos to upload or resume photos.",
+        );
+        return;
+      }
+    } catch (error) {
+      setErrorMessage(photoSetError("Photo set publish", error));
+      return;
+    }
+  } else {
+    const { error } = await supabase
+      .from("videos")
+      .update({ is_published: !video.is_published })
+      .eq("id", video.id);
+
+    if (error) {
+      setErrorMessage(`Could not update publishing: ${error.message}`);
+      return;
+    }
   }
 
   await loadVideos();
@@ -14525,6 +14595,8 @@ onClick={() => {
   }}
 >    <h2>Manage individual photo titles</h2>
     <p>{managedPhotoSet.title}</p>
+    {errorMessage && <p role="alert">{errorMessage}</p>}
+    {message && <p role="status">{message}</p>}
     <label
   className="secondary-button"
   style={{
@@ -14568,6 +14640,9 @@ onClick={() => {
               .from("photo-sets")
               .getPublicUrl(photo.storage_path).data.publicUrl
           }
+          onError={() => setErrorMessage(
+            `Photo image retrieval failed (photo-sets): ${photo.storage_path}. Check the image request status in browser Network tools; an image error alone cannot distinguish access denial, a missing object, or an unsupported format.`
+          )}
           alt={photo.title ?? "Photo"}
           style={{
             display: "block",
@@ -15330,7 +15405,7 @@ const legalCopy: Record<LegalPageKey, LegalPageContent> = {
             </p>
             <p>
               <strong>30 Day Membership:</strong> {THIRTY_DAY_PRICE} for the
-              first 30 days, then automatically renews at {TWO_DAY_RENEWAL_PRICE}
+              first 30 days, then automatically renews at {THIRTY_DAY_RENEWAL_PRICE}
               every 30 days until cancelled.
             </p>
             <p>
@@ -15689,7 +15764,7 @@ body: (
           <p>
             The 30 Day Membership is {THIRTY_DAY_PRICE} for the first 30 days.
             After the first 30 days, it automatically renews at
-            {TWO_DAY_RENEWAL_PRICE} every 30 days until cancelled and provides
+            {THIRTY_DAY_RENEWAL_PRICE} every 30 days until cancelled and provides
             full premium catalog access while active.
           </p>
         ),
@@ -16175,6 +16250,11 @@ function MainApp() {
       null
     );
 
+const [
+  checkoutReturnSetupToken,
+  setCheckoutReturnSetupToken,
+] = useState<string | null>(null);
+
 const [accessOpen, setAccessOpen] = useState(() => {
   const previewToken = window.sessionStorage.getItem(
     "spikeydeevip_admin_preview_token"
@@ -16445,6 +16525,58 @@ useEffect(() => {
           new URLSearchParams(window.location.search)
             .get("checkout_id");
 
+const setupLink = new URL(window.location.href);
+const hasUrlSetupToken = setupLink.searchParams.has("setup_token") ||
+  new URLSearchParams(setupLink.hash.slice(1)).has("setup_token");
+const validSetupToken = readSetupToken(setupLink);
+
+let activeSetupToken = validSetupToken;
+
+try {
+  if (validSetupToken && urlCheckoutId) {
+    sessionStorage.setItem(
+      PENDING_SETUP_STORAGE_KEY,
+      JSON.stringify({
+        checkoutId: urlCheckoutId,
+        setupToken: validSetupToken,
+      })
+    );
+  } else if (urlCheckoutId && !hasUrlSetupToken) {
+    const stored = sessionStorage.getItem(
+      PENDING_SETUP_STORAGE_KEY
+    );
+
+    if (stored) {
+      const parsed = JSON.parse(stored) as {
+        checkoutId?: string;
+        setupToken?: string;
+      };
+
+      if (
+        parsed.checkoutId === urlCheckoutId &&
+        typeof parsed.setupToken === "string" &&
+        /^[a-fA-F0-9]{64}$/.test(parsed.setupToken)
+      ) {
+        activeSetupToken = parsed.setupToken;
+      }
+    }
+  }
+} catch {
+  activeSetupToken = validSetupToken;
+}
+
+setCheckoutReturnSetupToken(activeSetupToken);
+if (hasUrlSetupToken) {
+  const sanitizedUrl = removeSetupToken(setupLink);
+
+  window.history.replaceState(
+    window.history.state,
+    "",
+    sanitizedUrl.pathname +
+      sanitizedUrl.search +
+      sanitizedUrl.hash
+  );
+}
         let storedCheckoutId: string | null = null;
 
         try {
@@ -16581,23 +16713,25 @@ if (path === "/messages") {
     setViewMode("home");
   };
 
-  const closeCheckoutReturn = () => {
-    setCheckoutReturnOpen(false);
-    setCheckoutReturnId(null);
+const closeCheckoutReturn = () => {
+  setCheckoutReturnOpen(false);
+  setCheckoutReturnId(null);
+  setCheckoutReturnSetupToken(null);
 
-    if (
-      window.location.pathname ===
-      "/checkout/return"
-    ) {
-      window.history.replaceState(
-        {},
-        "",
-        "/"
-      );
-    }
+  sessionStorage.removeItem(
+    PENDING_SETUP_STORAGE_KEY
+  );
 
-    setViewMode("home");
-  };
+  if (window.location.pathname === "/checkout/return") {
+    window.history.replaceState(
+      {},
+      "",
+      "/"
+    );
+  }
+
+  setViewMode("home");
+};
 
   useEffect(() => {
     if (membership.level === "none") {
@@ -16623,7 +16757,7 @@ if (path === "/messages") {
 
   const checkEmailForExistingMembership = async (
     email: string
-  ): Promise<string | null> => {
+  ): Promise<{ availablePlans: PaidPlan[] } | { message: string }> => {
     const normalizedEmail =
       email.trim().toLowerCase();
 
@@ -16639,23 +16773,24 @@ if (path === "/messages") {
       );
 
   if (error) {
-  return "We couldn't verify this email right now. Please try again.";
+  return { message: "We couldn't verify this email right now. Please try again." };
 }
 
     const result = data as {
       ok?: boolean;
       code?: string;
       message?: string;
+      availablePlans?: unknown;
     } | null;
 
     if (!result?.ok) {
-      return (
-        result?.message ??
-        "We could not verify this email right now. Please try again."
-      );
+      return { message: result?.message ?? "We could not verify this email right now. Please try again." };
     }
 
-    return null;
+    const availablePlans = Array.isArray(result.availablePlans)
+      ? result.availablePlans.filter((plan): plan is PaidPlan => plan === "two_day_pass" || plan === "thirty_day")
+      : ["two_day_pass" as const];
+    return { availablePlans };
   };
 
 
@@ -16684,34 +16819,38 @@ body: {
       );
     }
 
-    const result = data as {
-      ok?: boolean;
-      checkoutId?: string;
-      checkoutUrl?: string;
-      message?: string;
-    } | null;
+const result = data as {
+  ok?: boolean;
+  checkoutId?: string;
+  checkoutUrl?: string;
+  statusToken?: string;
+  message?: string;
+} | null;
 
-    if (
-      !result?.ok ||
-      !result.checkoutId ||
-      !result.checkoutUrl
-    ) {
+if (
+  !result?.ok ||
+  !result.checkoutId ||
+  !result.checkoutUrl ||
+  !result.statusToken ||
+  !/^[a-fA-F0-9]{64}$/.test(result.statusToken)
+) {
+
       return (
         result?.message ??
         `CCBill checkout for ${PLAN_LABELS[plan]} is not configured yet.`
       );
     }
 
-    sessionStorage.setItem(
-      PENDING_CHECKOUT_STORAGE_KEY,
-      JSON.stringify({
-        checkoutId: result.checkoutId,
-        plan,
-        email: normalizedEmail,
-        startedAt:
-          new Date().toISOString(),
-      })
-    );
+sessionStorage.setItem(
+  PENDING_CHECKOUT_STORAGE_KEY,
+  JSON.stringify({
+    checkoutId: result.checkoutId,
+    statusToken: result.statusToken,
+    plan,
+    email: normalizedEmail,
+    startedAt: new Date().toISOString(),
+  })
+);
 
     window.location.assign(
       result.checkoutUrl
@@ -16730,32 +16869,12 @@ body: {
     item:
       ContentItem
   ) => {
-    /*
-      Studio admin can inspect all catalog content while
-      developing/administering the site.
-    */
-
-    if (
-      adminAccess
-    ) {
-      return true;
-    }
-
-    /*
-      The browser only mirrors access for UX. The
-      bunny-stream-playback Edge Function remains authoritative.
-    */
-
-    if (fullMembershipActive) return true;
-
-    if (
-      twoDayActive &&
-      item.accessTier === "day_and_monthly"
-    ) {
-      return true;
-    }
-
-    return false;
+    return canWatchContent({
+      isAdmin: adminAccess,
+      fullMembershipActive,
+      twoDayActive,
+      accessTier: item.accessTier,
+    });
   };
 
   /* =======================================================
@@ -17054,24 +17173,13 @@ photo_set_images (
           );
 
       if (!error) {
-    const catalogItems = ((data ?? []) as VideoRecord[]).flatMap(
-  (video) => {
-    if (video.content_type !== "photo_set") {
-      return [video];
-    }
-
-    return (video.photo_set_images ?? [])
-      .sort((a, b) => a.sort_order - b.sort_order)
-      .map((photo) => ({
-        ...video,
-        id: `${video.id}-${photo.id}`,
-        thumbnail_url: supabase.storage
+    const catalogItems = expandPublishedCatalogRecords(
+      (data ?? []) as VideoRecord[],
+      (storagePath) =>
+        supabase.storage
           .from("photo-sets")
-          .getPublicUrl(photo.storage_path).data.publicUrl,
-        photo_count: 1,
-      }));
-  },
-);
+          .getPublicUrl(storagePath).data.publicUrl,
+    );
 
 setPublicVideos(catalogItems);
       } else {
@@ -18613,13 +18721,14 @@ until cancelled.
         />
       )}
 
-      {checkoutReturnOpen && (
-        <CheckoutReturnModal
-          checkoutId={checkoutReturnId}
-          onActivated={setMembership}
-          onClose={closeCheckoutReturn}
-        />
-      )}
+{checkoutReturnOpen && (
+  <CheckoutReturnModal
+    checkoutId={checkoutReturnId}
+    setupToken={checkoutReturnSetupToken}
+    onActivated={setMembership}
+    onClose={closeCheckoutReturn}
+  />
+)}
 
       {authOpen && (
         <AuthModal
